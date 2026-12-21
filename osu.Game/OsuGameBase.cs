@@ -51,6 +51,7 @@ using osu.Game.EzOsuGame.Beatmaps;
 using osu.Game.EzOsuGame.Background.Pixiv;
 using osu.Game.EzOsuGame.Camera;
 using osu.Game.EzOsuGame.Configuration;
+using osu.Game.EzOsuGame.Database;
 using osu.Game.EzOsuGame.ExternalRulesets;
 using osu.Game.EzOsuGame.Fonts;
 using osu.Game.EzOsuGame.Input;
@@ -528,6 +529,7 @@ namespace osu.Game
             dependencies.Cache(new EzLocalProfileService(Storage, realm, ezAnalysisPersistentStore, BeatmapManager, playerRatingAggregator, playerDanAggregator, localProfileStore,
                 skillProvider, playerPPPAggregator, ezAnalysisCache));
             dependencies.Cache(new EzLocalProfileOnlinePullService(API, ScoreManager, BeatmapManager, realm, Storage));
+            dependencies.Cache(new EzBeatmapHashMergeService(realm, Storage, BeatmapManager));
             dependencies.Cache(new EzAnalysisPlayerSelection());
 
             if (Ez2ConfigManager.Get<bool>(Ez2Setting.EzScoreRaceServiceEnabled))

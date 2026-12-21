@@ -3,15 +3,19 @@
 
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using osu.Framework.Allocation;
 using osu.Framework.Bindables;
 using osu.Framework.Extensions;
 using osu.Framework.Graphics;
 using osu.Framework.Localisation;
+using osu.Framework.Logging;
+using osu.Framework.Platform;
 using osu.Framework.Screens;
 using osu.Game.Database;
 using osu.Game.EzOsuGame.Audio;
 using osu.Game.EzOsuGame.Configuration;
+using osu.Game.EzOsuGame.Database;
 using osu.Game.EzOsuGame.Localization;
 using osu.Game.EzOsuGame.LocalProfile;
 using osu.Game.EzOsuGame.Scoring;
@@ -32,6 +36,10 @@ namespace osu.Game.EzOsuGame.Overlays
 
         private Bindable<bool>? latencyTrackerEnabled;
         private Action<ValueChangedEvent<bool>>? latencyThresholdVisibilityHandler;
+        private bool hashMergeRunning;
+
+        [Resolved(canBeNull: true)]
+        private GameHost? gameHost { get; set; }
 
         [BackgroundDependencyLoader]
         private void load(Ez2ConfigManager ezConfig,
@@ -45,6 +53,7 @@ namespace osu.Game.EzOsuGame.Overlays
                           RulesetStore? rulesetStore,
                           EzExternalRulesetManagerDialog? externalRulesetManager,
                           EzDataRebuildDialog? rebuildDialog,
+                          EzBeatmapHashMergeService? hashMergeService,
                           IPerformFromScreenRunner? performer)
         {
             EzDataRebuildSettingsSection.AddTo(this, backgroundDataStoreProcessor, skillStore, playerSkillStore, localProfileService?.Store, rebuildDialog);
@@ -71,6 +80,14 @@ namespace osu.Game.EzOsuGame.Overlays
                 TooltipText = EzSettingsStrings.EXTERNAL_RULESET_MANAGER_TOOLTIP,
                 Keywords = new[] { "ruleset", "external", "mapping", "onlineid", "第三方", "规则集", "映射", "外部" },
                 Action = () => externalRulesetManager?.ShowManager(),
+            });
+
+            Add(new SettingsButtonV2
+            {
+                Text = MERGE_DUPLICATE_HASH_BEATMAPS,
+                TooltipText = MERGE_DUPLICATE_HASH_BEATMAPS_TOOLTIP,
+                Keywords = new[] { "merge", "duplicate", "hash", "beatmap", "score", "realm", "backup", "合并", "重复", "谱面", "成绩", "备份", "清理" },
+                Action = () => requestMergeDuplicateHashBeatmaps(hashMergeService, dialogOverlay, notifications),
             });
 
             latencyTrackerEnabled = ezConfig.GetBindable<bool>(Ez2Setting.InputAudioLatencyTracker);
@@ -341,6 +358,136 @@ namespace osu.Game.EzOsuGame.Overlays
                                .ContinueWith(t => EzLocalProfileComputeNotification.Finish(t, localProfileService, notification, notifications));
         }
 
+        private void requestMergeDuplicateHashBeatmaps(
+            EzBeatmapHashMergeService? hashMergeService,
+            IDialogOverlay? dialogOverlay,
+            INotificationOverlay? notifications)
+        {
+            if (hashMergeService == null || dialogOverlay == null)
+            {
+                notifications?.Post(new SimpleErrorNotification { Text = MERGE_DUPLICATE_HASH_FAILED });
+                return;
+            }
+
+            if (hashMergeRunning)
+                return;
+
+            dialogOverlay.Push(new EzBeatmapHashMergeConfirmDialog(() => runMergeDuplicateHashBeatmaps(hashMergeService, notifications)));
+        }
+
+        private void runMergeDuplicateHashBeatmaps(EzBeatmapHashMergeService hashMergeService, INotificationOverlay? notifications)
+        {
+            if (hashMergeRunning)
+                return;
+
+            hashMergeRunning = true;
+
+            ProgressNotification? notification = null;
+
+            if (notifications != null)
+            {
+                notification = new ProgressNotification
+                {
+                    Text = MERGE_DUPLICATE_HASH_BACKING_UP,
+                    Progress = 0.05f,
+                    State = ProgressNotificationState.Active,
+                };
+                notifications.Post(notification);
+            }
+
+            var progress = notification != null ? new MergeProgressForwarder(notification) : null;
+            var scheduler = gameHost?.UpdateThread.Scheduler ?? Scheduler;
+            Task<EzBeatmapHashMergeResult> mergeTask = hashMergeService.BackUpAndMergeAsync(progress);
+
+            mergeTask.ContinueWith(_ =>
+            {
+                try
+                {
+                    scheduler.Add(() => finishMergeDuplicateHashBeatmaps(mergeTask, hashMergeService, notification, notifications));
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The game is shutting down; the merge task still logs its own failure if it faults.
+                }
+            }, TaskScheduler.Default);
+        }
+
+        private void finishMergeDuplicateHashBeatmaps(
+            Task<EzBeatmapHashMergeResult> mergeTask,
+            EzBeatmapHashMergeService hashMergeService,
+            ProgressNotification? notification,
+            INotificationOverlay? notifications)
+        {
+            hashMergeRunning = false;
+
+            if (mergeTask.IsFaulted)
+            {
+                Logger.Error(mergeTask.Exception, "Failed to merge duplicate-hash beatmaps");
+
+                if (notification != null)
+                    notification.State = ProgressNotificationState.Cancelled;
+
+                notifications?.Post(new SimpleErrorNotification { Text = MERGE_DUPLICATE_HASH_FAILED });
+                return;
+            }
+
+            if (mergeTask.IsCanceled)
+            {
+                if (notification != null)
+                    notification.State = ProgressNotificationState.Cancelled;
+                return;
+            }
+
+            var result = mergeTask.GetResultSafely();
+            hashMergeService.InvalidateCaches(result);
+
+            LocalisableString summary = LocalisableString.Format(
+                MERGE_DUPLICATE_HASH_DONE.ToString(),
+                result.BackupPath,
+                result.MergedHashGroups,
+                result.RemovedBeatmaps,
+                result.RemovedBeatmapSets,
+                result.ReassignedScores);
+
+            if (notification != null)
+            {
+                notification.Progress = 1f;
+                notification.CompletionText = summary;
+                notification.State = ProgressNotificationState.Completed;
+            }
+            else
+                notifications?.Post(new SimpleNotification { Text = summary });
+        }
+
+        private sealed class MergeProgressForwarder : IProgress<EzBeatmapHashMergePhase>
+        {
+            private readonly ProgressNotification notification;
+
+            public MergeProgressForwarder(ProgressNotification notification)
+            {
+                this.notification = notification;
+            }
+
+            public void Report(EzBeatmapHashMergePhase value)
+            {
+                if (notification.State is ProgressNotificationState.Cancelled or ProgressNotificationState.Completed)
+                    return;
+
+                switch (value)
+                {
+                    case EzBeatmapHashMergePhase.BackingUp:
+                        notification.Text = MERGE_DUPLICATE_HASH_BACKING_UP;
+                        notification.Progress = 0.05f;
+                        break;
+
+                    case EzBeatmapHashMergePhase.Merging:
+                        notification.Text = MERGE_DUPLICATE_HASH_MERGING;
+                        notification.Progress = 0.5f;
+                        break;
+                }
+            }
+        }
+
         private void requestOnlinePull(
             EzLocalProfileOnlinePullService? onlinePullService,
             EzLocalProfileService? localProfileService,
@@ -539,6 +686,45 @@ namespace osu.Game.EzOsuGame.Overlays
             "BatchAllEvents: block PlayerLoader until ghost timelines are prebuilt (default)."
             + "\nStreamByClock: do not block entering play; HUD interpolates once timelines arrive."
             + "\nOnly applies when the score-race service is enabled.");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_BEATMAPS = new EzLocalizationManager.EzLocalisableString(
+            "合并重复 Hash 的谱面与成绩", "Merge Duplicate-Hash Beatmaps and Scores");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_BEATMAPS_TOOLTIP = new EzLocalizationManager.EzLocalisableString(
+            "找出不同 beatmapset 里 Hash 相同的谱面，只保留优先级最高的 set 里的那一张，"
+            + "对应 Hash 的成绩改为关联到保留的谱面；合并后变空的 set 会被删除。"
+            + "\n优先级：上架(Ranked) > 过审(Approved/Qualified) > Loved > 待定(Pending) > WIP > 坟场(Graveyard) > 本地(None/LocallyModified)。"
+            + "\n同优先级保留较早加入的 set。执行前会把 Realm 数据库备份到数据目录的 backups/ 文件夹。",
+            "Merges beatmaps sharing the same hash across different beatmap sets, keeping the copy in the highest-priority set, "
+            + "reattaching scores for that hash to the surviving beatmap, and deleting sets left empty."
+            + "\nPriority: Ranked > Approved/Qualified > Loved > Pending > WIP > Graveyard > local (None/LocallyModified)."
+            + "\nEqual priority keeps the earlier-added set. The Realm database is backed up to backups/ in the data directory first.");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_CONFIRM_HEADER = new EzLocalizationManager.EzLocalisableString(
+            "合并重复 Hash 的谱面与成绩", "Merge Duplicate-Hash Beatmaps and Scores");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_CONFIRM_BODY = new EzLocalizationManager.EzLocalisableString(
+            "会先备份 Realm 数据库到数据目录的 backups/ 文件夹，然后删除重复谱面及其变空的 beatmapset，并把对应成绩关联到优先级最高的 set 中保留的谱面。"
+            + "\n此操作不可在游戏内撤销，只能使用备份恢复。",
+            "This backs up the Realm database to backups/ under the data directory first, then removes duplicate beatmaps and beatmap sets left empty, "
+            + "reattaching matching scores to the surviving beatmap in the highest-priority set."
+            + "\nThis cannot be undone in-game; restore from the backup if needed.");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_CONFIRM_BUTTON = new EzLocalizationManager.EzLocalisableString(
+            "备份并合并", "Back Up and Merge");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_BACKING_UP = new EzLocalizationManager.EzLocalisableString(
+            "正在备份 Realm 数据库到 backups/…", "Backing up Realm database to backups/…");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_MERGING = new EzLocalizationManager.EzLocalisableString(
+            "正在合并重复 Hash 的谱面与成绩…", "Merging duplicate-hash beatmaps and scores…");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_DONE = new EzLocalizationManager.EzLocalisableString(
+            "合并完成：备份 {0}；合并 {1} 组 Hash，删除 {2} 张重复谱面、{3} 个变空的 beatmapset，重新关联 {4} 条成绩。",
+            "Merge complete: backup {0}; {1} hash group(s) merged, {2} duplicate beatmap(s) and {3} emptied beatmap set(s) removed, {4} score(s) reattached.");
+
+        internal static readonly LocalisableString MERGE_DUPLICATE_HASH_FAILED = new EzLocalizationManager.EzLocalisableString(
+            "合并重复 Hash 的谱面与成绩失败，请查看日志。", "Failed to merge duplicate-hash beatmaps and scores; check the log.");
     }
 
     internal partial class EzLocalProfileComputeButton : SettingsButtonV2
